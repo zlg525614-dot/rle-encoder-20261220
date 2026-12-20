@@ -110,6 +110,8 @@ def encode_parts(data: bytes, n: int) -> list:
         if h == cm80:
             out = bytearray(b"\x001" * clen)
             out[0::2] = chunk_mv
+            if end == n and tail_char == -1:
+                return [out]
             if cb0 == tail_char:
                 append(bytes((tail_char,)) + str(tail_len + 1).encode("ascii"))
                 s_idx = 2
@@ -126,6 +128,42 @@ def encode_parts(data: bytes, n: int) -> list:
             continue
 
         h1 = h >> 7
+
+        # Fast path: sparse runs (avg run length > 16) detected via O(1) hardware POPCNT
+        # Skips Hillis-Steele and packing completely when a chunk has very few runs.
+        r_est = h.bit_count()
+        if r_est * 16 < clen:
+            chars = (x & (h1 * 255)).to_bytes(clen, "little").translate(None, b"\x00")
+            parts = h.to_bytes(clen, "little").split(b"\x80")
+            parts.pop()
+            out_list = [None] * (2 * r_est)
+            out_list[0::2] = [bytes((ch,)) for ch in chars]
+            out_list[1::2] = [str(len(p) + 1).encode("ascii") for p in parts]
+            enc = b"".join(out_list)
+            pos = end
+            if pos == n and tail_char == -1:
+                return [enc]
+            enc_mv = memoryview(enc)
+            if cb0 == tail_char:
+                i = 1
+                elen = len(enc)
+                while i < elen and enc[i] < 97:
+                    i += 1
+                append(bytes((tail_char,)) + str(tail_len + int(enc[1:i])).encode("ascii"))
+                enc_start = i
+            else:
+                if tail_char != -1:
+                    append(bytes((tail_char,)) + str(tail_len).encode("ascii"))
+                enc_start = 0
+            j = len(enc) - 1
+            while enc[j] < 97:
+                j -= 1
+            tail_char = enc[j]
+            tail_len = int(enc[j + 1 :])
+            if j > enc_start:
+                append(enc_mv[enc_start:j])
+            continue
+
         z1 = (cm80 ^ h) << 1
 
         # Exact check for 8-letter aligned alphabet subset (3 char bits + 5 length bits)
@@ -170,50 +208,40 @@ def encode_parts(data: bytes, n: int) -> list:
             packed = raw.translate(None, b"\x00")
             r = len(packed)
 
-            if max_len == 16 and r * 12 < clen:
-                mask_ff = (h << 1) - h1
-                chars = (x & mask_ff).to_bytes(clen, "little").translate(None, b"\x00")
-                parts = h.to_bytes(clen, "little").split(b"\x80")
-                parts.pop()
-                out_list = [None] * (2 * r)
-                out_list[0::2] = [bytes((ch,)) for ch in chars]
-                out_list[1::2] = [str(len(p) + 1).encode("ascii") for p in parts]
-                enc = b"".join(out_list)
+            base = cb0 & 0x78
+            u8c = unpack8_char.get(base)
+            if u8c is None:
+                u8c = b"".join(bytes((base | c,)) * 32 for c in range(8))
+                unpack8_char[base] = u8c
+            if unpack8_len is None:
+                unpack8_len = (b"\x00123456789" + bytes(range(128, 150))) * 8
+
+            out = bytearray(2 * r)
+            out[0::2] = packed.translate(u8c)
+            out[1::2] = packed.translate(unpack8_len)
+
+            if max_len == 10:
+                enc = out.replace(b"\x80", b"10")
+            elif max_len > 10:
+                enc = out
+                for code, rep in _REP_10_16:
+                    if code in enc:
+                        enc = enc.replace(code, rep)
+                if b"\x87" in enc:
+                    raw_m = raw.translate(unpack8_len)
+                    long_lens = []
+                    p = raw_m.find(135)
+                    while p != -1:
+                        rlen = _find_run_len_back(data, pos + p, pos, data[pos + p])
+                        long_lens.append(str(rlen).encode("ascii"))
+                        p = raw_m.find(135, p + 1)
+                    parts = enc.split(b"\x87")
+                    merged = [None] * (len(parts) + len(long_lens))
+                    merged[0::2] = parts
+                    merged[1::2] = long_lens
+                    enc = b"".join(merged)
             else:
-                base = cb0 & 0x78
-                u8c = unpack8_char.get(base)
-                if u8c is None:
-                    u8c = b"".join(bytes((base | c,)) * 32 for c in range(8))
-                    unpack8_char[base] = u8c
-                if unpack8_len is None:
-                    unpack8_len = (b"\x00123456789" + bytes(range(128, 150))) * 8
-
-                out = bytearray(2 * r)
-                out[0::2] = packed.translate(u8c)
-                out[1::2] = packed.translate(unpack8_len)
-
-                if max_len == 10:
-                    enc = out.replace(b"\x80", b"10")
-                elif max_len > 10:
-                    enc = out
-                    for code, rep in _REP_10_16:
-                        if code in enc:
-                            enc = enc.replace(code, rep)
-                    if b"\x87" in enc:
-                        raw_m = raw.translate(unpack8_len)
-                        long_lens = []
-                        p = raw_m.find(135)
-                        while p != -1:
-                            rlen = _find_run_len_back(data, pos + p, pos, data[pos + p])
-                            long_lens.append(str(rlen).encode("ascii"))
-                            p = raw_m.find(135, p + 1)
-                        parts = enc.split(b"\x87")
-                        merged = [None] * (len(parts) + len(long_lens))
-                        merged[0::2] = parts
-                        merged[1::2] = long_lens
-                        enc = b"".join(merged)
-                else:
-                    enc = out
+                enc = out
         else:
             # General 26-letter SWAR path: pack (char_1..26 * 9 + cnt_0..8) in 9..242, 255 = long
             a = z1 & (z1 << 8)
@@ -261,70 +289,64 @@ def encode_parts(data: bytes, n: int) -> list:
                 raw = (packed_int | (long_end * 255)).to_bytes(clen, "little")
                 packed = raw.translate(None, b"\x00")
                 r = len(packed)
-                if r * 12 < clen:
-                    mask_ff = (h << 1) - h1
-                    chars = (x & mask_ff).to_bytes(clen, "little").translate(None, b"\x00")
-                    parts = h.to_bytes(clen, "little").split(b"\x80")
-                    parts.pop()
-                    out_list = [None] * (2 * r)
-                    out_list[0::2] = [bytes((ch,)) for ch in chars]
-                    out_list[1::2] = [str(len(p) + 1).encode("ascii") for p in parts]
-                    enc = b"".join(out_list)
+                out = bytearray(2 * r)
+                out[0::2] = packed.translate(unpack26_char)
+                out[1::2] = packed.translate(unpack26_digit)
+
+                # Stream long-run replacements directly into out_parts without split/join
+                raw_find = raw.find
+                out_find = out.find
+                mv_out = memoryview(out)
+                olen = len(out)
+                rp = raw_find(255)
+                op = out_find(b"\xff\xff")
+
+                if op == 0:
+                    lead_len = _find_run_len_back(data, pos + rp, pos, cb0)
+                    s_idx = 2
+                    rp = raw_find(255, rp + 1)
+                    op = out_find(b"\xff\xff", 2)
                 else:
-                    out = bytearray(2 * r)
-                    out[0::2] = packed.translate(unpack26_char)
-                    out[1::2] = packed.translate(unpack26_digit)
+                    lead_len = out[1] - 48
+                    s_idx = 2
 
-                    # Stream long-run replacements directly into out_parts without split/join
-                    raw_find = raw.find
-                    out_find = out.find
-                    mv_out = memoryview(out)
-                    olen = len(out)
-                    rp = raw_find(255)
-                    op = out_find(b"\xff\xff")
+                if cb0 == tail_char:
+                    append(bytes((tail_char,)) + str(tail_len + lead_len).encode("ascii"))
+                else:
+                    if tail_char != -1:
+                        append(bytes((tail_char,)) + str(tail_len).encode("ascii"))
+                    append(bytes((cb0,)) + str(lead_len).encode("ascii"))
 
-                    if op == 0:
-                        lead_len = _find_run_len_back(data, pos + rp, pos, cb0)
-                        s_idx = 2
-                        rp = raw_find(255, rp + 1)
-                        op = out_find(b"\xff\xff", 2)
-                    else:
-                        lead_len = out[1] - 48
-                        s_idx = 2
+                last_start = olen - 2
+                prev_o = s_idx
+                while op != -1 and op < last_start:
+                    if op > prev_o:
+                        append(mv_out[prev_o:op])
+                    ch = data[pos + rp]
+                    rlen = _find_run_len_back(data, pos + rp, pos, ch)
+                    append(bytes((ch,)) + str(rlen).encode("ascii"))
+                    prev_o = op + 2
+                    rp = raw_find(255, rp + 1)
+                    op = out_find(b"\xff\xff", prev_o)
 
-                    if cb0 == tail_char:
-                        append(bytes((tail_char,)) + str(tail_len + lead_len).encode("ascii"))
-                    else:
-                        if tail_char != -1:
-                            append(bytes((tail_char,)) + str(tail_len).encode("ascii"))
-                        append(bytes((cb0,)) + str(lead_len).encode("ascii"))
+                if last_start > prev_o:
+                    append(mv_out[prev_o:last_start])
 
-                    last_start = olen - 2
-                    prev_o = s_idx
-                    while op != -1 and op < last_start:
-                        if op > prev_o:
-                            append(mv_out[prev_o:op])
-                        ch = data[pos + rp]
-                        rlen = _find_run_len_back(data, pos + rp, pos, ch)
-                        append(bytes((ch,)) + str(rlen).encode("ascii"))
-                        prev_o = op + 2
-                        rp = raw_find(255, rp + 1)
-                        op = out_find(b"\xff\xff", prev_o)
+                if op == last_start:
+                    tail_char = data[pos + rp]
+                    tail_len = _find_run_len_back(data, pos + rp, pos, tail_char)
+                else:
+                    tail_char = out[last_start]
+                    tail_len = out[last_start + 1] - 48
 
-                    if last_start > prev_o:
-                        append(mv_out[prev_o:last_start])
-
-                    if op == last_start:
-                        tail_char = data[pos + rp]
-                        tail_len = _find_run_len_back(data, pos + rp, pos, tail_char)
-                    else:
-                        tail_char = out[last_start]
-                        tail_len = out[last_start + 1] - 48
-
-                    pos = end
-                    continue
+                pos = end
+                continue
 
         pos = end
+
+        # Single-chunk fast exit: skip boundary parsing when entire input fit in one chunk
+        if pos == n and tail_char == -1:
+            return [enc]
 
         # Merge leading run with previous chunk's tail and peel trailing run
         enc_mv = memoryview(enc)
@@ -393,16 +415,25 @@ def main() -> None:
     fd = os.open(in_path, os.O_RDONLY)
     try:
         size = os.fstat(fd).st_size
-        data = os.read(fd, size if size > 0 else 1048576)
-        if len(data) < size:
-            chunks = [data]
-            rem = size - len(data)
-            while rem > 0:
-                blk = os.read(fd, rem)
+        if size > 0:
+            data = os.read(fd, size)
+            if len(data) < size:
+                chunks = [data]
+                rem = size - len(data)
+                while rem > 0:
+                    blk = os.read(fd, rem)
+                    if not blk:
+                        break
+                    chunks.append(blk)
+                    rem -= len(blk)
+                data = b"".join(chunks)
+        else:
+            chunks = []
+            while True:
+                blk = os.read(fd, 65536)
                 if not blk:
                     break
                 chunks.append(blk)
-                rem -= len(blk)
             data = b"".join(chunks)
     finally:
         os.close(fd)
